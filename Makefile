@@ -2,6 +2,17 @@
 CFLAGS = -O2 -Wall
 BIN_DIR = ${DESTDIR}/usr/bin
 
+UNAME_S := $(shell uname -s)
+
+ifeq ($(findstring MINGW,$(UNAME_S)),MINGW)
+    IS_MINGW := 1
+endif
+
+WS2_LDFLAGS =
+ifeq ($(IS_MINGW),1)
+    WS2_LDFLAGS += -lws2_32
+endif
+
 all: dmg2img vfdecrypt 
 
 dmg2img: dmg2img.c dmg2img.h mntcmd.h gpt.h dmg2img.o base64.o adc.o 
@@ -17,7 +28,7 @@ adc.o: adc.c adc.h
 	$(CC) $(CFLAGS) -c adc.c
 
 vfdecrypt: vfdecrypt.c
-	$(CC) $(CFLAGS) -s -o vfdecrypt vfdecrypt.c -lcrypto
+	$(CC) $(CFLAGS) -s -o vfdecrypt vfdecrypt.c -lcrypto $(WS2_LDFLAGS)
 
 install: dmg2img vfdecrypt
 	mkdir -p ${BIN_DIR}
