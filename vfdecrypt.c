@@ -35,9 +35,13 @@
 #include <string.h>
 #include <unistd.h>
 #include <inttypes.h>
+#include <limits.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <arpa/inet.h>
+#endif
 #include <openssl/sha.h>
-#include <openssl/aes.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
 
@@ -183,8 +187,8 @@ void adjust_v2_header_byteorder(cencrypted_v2_pwheader *pwhdr) {
   pwhdr->encrypted_keyblob_size = htonl(pwhdr->encrypted_keyblob_size);
 }
 
-HMAC_CTX hmacsha1_ctx;
-AES_KEY aes_decrypt_key;
+uint8_t hmacsha1_key_global[MD_LENGTH];
+uint8_t aes_decrypt_key_global[CIPHER_KEY_LENGTH];
 int CHUNK_SIZE=4096;  // default
 
 /**
@@ -192,73 +196,111 @@ int CHUNK_SIZE=4096;  // default
  *   * truncate128(HMAC-SHA1(hmacsha1key||blockno))
  *    */
 void compute_iv(uint32_t chunk_no, uint8_t *iv) {
-  unsigned char mdResult[MD_LENGTH];
-  unsigned int mdLen;
+  unsigned char mdResult[EVP_MAX_MD_SIZE];
+  unsigned int mdLen = 0;
   
   chunk_no = OSSwapHostToBigInt32(chunk_no);
-  HMAC_Init_ex(&hmacsha1_ctx, NULL, 0, NULL, NULL);
-  HMAC_Update(&hmacsha1_ctx, (void *) &chunk_no, sizeof(uint32_t));
-  HMAC_Final(&hmacsha1_ctx, mdResult, &mdLen);
+  if (HMAC(EVP_sha1(), hmacsha1_key_global, MD_LENGTH,
+           (unsigned char *) &chunk_no, sizeof(uint32_t),
+           mdResult, &mdLen) == NULL || mdLen < CIPHER_BLOCKSIZE) {
+    fprintf(stderr, "internal error while computing IV!\n");
+    exit(1);
+  }
   memcpy(iv, mdResult, CIPHER_BLOCKSIZE);
 }
 
 void decrypt_chunk(uint8_t *ctext, uint8_t *ptext, uint32_t chunk_no) {
+  EVP_CIPHER_CTX *ctx;
   uint8_t iv[CIPHER_BLOCKSIZE];
+  int outlen = 0, tmplen = 0;
 
   compute_iv(chunk_no, iv);
-  AES_cbc_encrypt(ctext, ptext, CHUNK_SIZE, &aes_decrypt_key, iv, AES_DECRYPT);
+
+  ctx = EVP_CIPHER_CTX_new();
+  if (ctx == NULL) {
+    fprintf(stderr, "EVP_CIPHER_CTX_new failed during chunk decrypt!\n");
+    exit(1);
+  }
+  if (!EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), NULL, aes_decrypt_key_global, iv) ||
+      !EVP_CIPHER_CTX_set_padding(ctx, 0) ||
+      !EVP_DecryptUpdate(ctx, ptext, &outlen, ctext, CHUNK_SIZE) ||
+      !EVP_DecryptFinal_ex(ctx, ptext + outlen, &tmplen) ||
+      outlen + tmplen != CHUNK_SIZE) {
+    fprintf(stderr, "internal error during AES-CBC chunk decrypt!\n");
+    EVP_CIPHER_CTX_free(ctx);
+    exit(1);
+  }
+  EVP_CIPHER_CTX_free(ctx);
 }
 
 /* DES3-EDE unwrap operation loosely based on to RFC 2630, section 12.6 
  *    wrapped_key has to be 40 bytes in length.  */
 int apple_des3_ede_unwrap_key(uint8_t *wrapped_key, int wrapped_key_len, uint8_t *decryptKey, uint8_t *unwrapped_key) {
-  EVP_CIPHER_CTX ctx;
-  uint8_t *TEMP1, *TEMP2, *CEKICV;
+  EVP_CIPHER_CTX *ctx;
+  uint8_t *TEMP1 = NULL, *TEMP2 = NULL, *CEKICV = NULL;
   uint8_t IV[8] = { 0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05 };
-  int outlen, tmplen, i;
+  int outlen = 0, tmplen = 0, i;
+  int ret = -1;
 
-  EVP_CIPHER_CTX_init(&ctx);
+  ctx = EVP_CIPHER_CTX_new();
+  if (ctx == NULL) {
+    fprintf(stderr, "EVP_CIPHER_CTX_new failed!\n");
+    goto cleanup;
+  }
+
   /* result of the decryption operation shouldn't be bigger than ciphertext */
   TEMP1 = malloc(wrapped_key_len);
   TEMP2 = malloc(wrapped_key_len);
   CEKICV = malloc(wrapped_key_len);
-  /* uses PKCS#7 padding for symmetric key operations by default */
-  EVP_DecryptInit_ex(&ctx, EVP_des_ede3_cbc(), NULL, decryptKey, IV);
-
-  if(!EVP_DecryptUpdate(&ctx, TEMP1, &outlen, wrapped_key, wrapped_key_len)) {
-    fprintf(stderr, "internal error (1) during key unwrap operation!\n");
-    return(-1);
+  if (TEMP1 == NULL || TEMP2 == NULL || CEKICV == NULL) {
+    fprintf(stderr, "out of memory during key unwrap operation!\n");
+    goto cleanup;
   }
-  if(!EVP_DecryptFinal_ex(&ctx, TEMP1 + outlen, &tmplen)) {
+
+  /* uses PKCS#7 padding for symmetric key operations by default */
+  if (!EVP_DecryptInit_ex(ctx, EVP_des_ede3_cbc(), NULL, decryptKey, IV)) {
+    fprintf(stderr, "internal error (0) during key unwrap operation!\n");
+    goto cleanup;
+  }
+
+  if(!EVP_DecryptUpdate(ctx, TEMP1, &outlen, wrapped_key, wrapped_key_len)) {
+    fprintf(stderr, "internal error (1) during key unwrap operation!\n");
+    goto cleanup;
+  }
+  if(!EVP_DecryptFinal_ex(ctx, TEMP1 + outlen, &tmplen)) {
     fprintf(stderr, "internal error (2) during key unwrap operation!\n");
-    return(-1);
+    goto cleanup;
   }
   outlen += tmplen;
-  EVP_CIPHER_CTX_cleanup(&ctx);
+  EVP_CIPHER_CTX_reset(ctx);
 
   /* reverse order of TEMP3 */
   for(i = 0; i < outlen; i++) TEMP2[i] = TEMP1[outlen - i - 1];
 
-  EVP_CIPHER_CTX_init(&ctx);
   /* uses PKCS#7 padding for symmetric key operations by default */
-  EVP_DecryptInit_ex(&ctx, EVP_des_ede3_cbc(), NULL, decryptKey, TEMP2);
-  if(!EVP_DecryptUpdate(&ctx, CEKICV, &outlen, TEMP2+8, outlen-8)) {
-    fprintf(stderr, "internal error (3) during key unwrap operation!\n");
-    return(-1);
+  if (!EVP_DecryptInit_ex(ctx, EVP_des_ede3_cbc(), NULL, decryptKey, TEMP2)) {
+    fprintf(stderr, "internal error (3a) during key unwrap operation!\n");
+    goto cleanup;
   }
-  if(!EVP_DecryptFinal_ex(&ctx, CEKICV + outlen, &tmplen)) {
+  if(!EVP_DecryptUpdate(ctx, CEKICV, &outlen, TEMP2+8, outlen-8)) {
+    fprintf(stderr, "internal error (3) during key unwrap operation!\n");
+    goto cleanup;
+  }
+  if(!EVP_DecryptFinal_ex(ctx, CEKICV + outlen, &tmplen)) {
     fprintf(stderr, "internal error (4) during key unwrap operation!\n");
-    return(-1);
+    goto cleanup;
   }
 
   outlen += tmplen;
-  EVP_CIPHER_CTX_cleanup(&ctx);
-
   memcpy(unwrapped_key, CEKICV+4, outlen-4);
+  ret = 0;
+
+cleanup:
+  EVP_CIPHER_CTX_free(ctx);
   free(TEMP1);
   free(TEMP2);
   free(CEKICV);
-  return(0);
+  return(ret);
 }
 
 int unwrap_v1_header(char *passphrase, cencrypted_v1_header *header, uint8_t *aes_key, uint8_t *hmacsha1_key) {
@@ -279,35 +321,58 @@ int unwrap_v1_header(char *passphrase, cencrypted_v1_header *header, uint8_t *ae
 int unwrap_v2_header(char *passphrase, cencrypted_v2_pwheader *header, uint8_t *aes_key, uint8_t *hmacsha1_key) {
   /* derived key is a 3DES-EDE key */
   uint8_t derived_key[192/8];
-  EVP_CIPHER_CTX ctx;
-  uint8_t *TEMP1;
-  int outlen, tmplen;
+  EVP_CIPHER_CTX *ctx = NULL;
+  uint8_t *TEMP1 = NULL;
+  int outlen = 0, tmplen = 0;
+  int ret = -1;
 
   PKCS5_PBKDF2_HMAC_SHA1(passphrase, strlen(passphrase), (unsigned char*)header->kdf_salt, 20,
 			 PBKDF2_ITERATION_COUNT, sizeof(derived_key), derived_key);
 
   print_hex(derived_key, 192/8);
 
-  EVP_CIPHER_CTX_init(&ctx);
+  ctx = EVP_CIPHER_CTX_new();
+  if (ctx == NULL) {
+    fprintf(stderr, "EVP_CIPHER_CTX_new failed!\n");
+    goto cleanup;
+  }
+
   /* result of the decryption operation shouldn't be bigger than ciphertext */
   TEMP1 = malloc(header->encrypted_keyblob_size);
-  /* uses PKCS#7 padding for symmetric key operations by default */
-  EVP_DecryptInit_ex(&ctx, EVP_des_ede3_cbc(), NULL, derived_key, header->blob_enc_iv);
-
-  if(!EVP_DecryptUpdate(&ctx, TEMP1, &outlen, header->encrypted_keyblob, header->encrypted_keyblob_size)) {
-    fprintf(stderr, "internal error (1) during key unwrap operation!\n");
-    return(-1);
+  if (TEMP1 == NULL) {
+    fprintf(stderr, "out of memory during key unwrap operation!\n");
+    goto cleanup;
   }
-  if(!EVP_DecryptFinal_ex(&ctx, TEMP1 + outlen, &tmplen)) {
+
+  /* uses PKCS#7 padding for symmetric key operations by default */
+  if (!EVP_DecryptInit_ex(ctx, EVP_des_ede3_cbc(), NULL, derived_key, header->blob_enc_iv)) {
+    fprintf(stderr, "internal error (0) during key unwrap operation!\n");
+    goto cleanup;
+  }
+
+  if(!EVP_DecryptUpdate(ctx, TEMP1, &outlen, header->encrypted_keyblob, header->encrypted_keyblob_size)) {
+    fprintf(stderr, "internal error (1) during key unwrap operation!\n");
+    goto cleanup;
+  }
+  if(!EVP_DecryptFinal_ex(ctx, TEMP1 + outlen, &tmplen)) {
     fprintf(stderr, "internal error (2) during key unwrap operation!\n");
-    return(-1);
+    goto cleanup;
   }
   outlen += tmplen;
-  EVP_CIPHER_CTX_cleanup(&ctx);
+
+  if (outlen < 20) {
+    fprintf(stderr, "decrypted key blob is too short!\n");
+    goto cleanup;
+  }
+
   memcpy(aes_key, TEMP1, 16);
   memcpy(hmacsha1_key, TEMP1, 20);
+  ret = 0;
 
-  return(0);
+cleanup:
+  EVP_CIPHER_CTX_free(ctx);
+  free(TEMP1);
+  return(ret);
 }
 
 int determine_header_version(FILE *dmg) {
@@ -326,11 +391,12 @@ int main(int argc, char *argv[]) {
   cencrypted_v1_header v1header;
   cencrypted_v2_pwheader v2header;
   
-  uint8_t hmacsha1_key[20], aes_key[16], inbuf[CHUNK_SIZE], outbuf[CHUNK_SIZE];
+  uint8_t hmacsha1_key[20], aes_key[16];
+  uint8_t *inbuf = NULL, *outbuf = NULL;
   uint32_t chunk_no;
   int hdr_version, c, optError = 0;
   char inFile[512], outFile[512], passphrase[512], cmd[640];
-  int iflag = 0, oflag = 0, pflag = 0, kflag = 0, verbose = 0;
+  int pflag = 0, kflag = 0, verbose = 0, eflag = 0;
   extern char *optarg;
   extern int optind, optopt;
   
@@ -355,15 +421,13 @@ int main(int argc, char *argv[]) {
       verbose++;
       break;
     case 'e':
-      *cmd = 1;
+      eflag = 1;
       break;
     case 'i':
       if(optarg) strncpy(inFile, optarg, sizeof(inFile)-1);
-      iflag = 1;
       break;
     case 'o':
       if (optarg) strncpy(outFile, optarg, sizeof(outFile)-1);
-      oflag = 1;
       break;
     case 'p':
       if (optarg) strncpy(passphrase, optarg, sizeof(passphrase)-1);
@@ -393,7 +457,7 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  if (*cmd && *inFile) {
+  if (eflag && *inFile) {
       sprintf(cmd, 
 "strings %s | grep '^[0-9a-fA-F]*$' | awk '{ if (length($1) == 72) print; }'",
               inFile);
@@ -432,7 +496,7 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "header corrupted?\n"), exit(1);
     }
     adjust_v1_header_byteorder(&v1header);
-    if(!kflag) unwrap_v1_header(passphrase, &v1header, aes_key, hmacsha1_key);
+    if(!kflag && unwrap_v1_header(passphrase, &v1header, aes_key, hmacsha1_key) != 0) exit(1);
   }
   
   if (hdr_version == 2) {
@@ -442,13 +506,25 @@ int main(int argc, char *argv[]) {
     }
     adjust_v2_header_byteorder(&v2header);
     dump_v2_header(&v2header);
-    if(!kflag) unwrap_v2_header(passphrase, &v2header, aes_key, hmacsha1_key);
-    CHUNK_SIZE = v2header.blocksize;
+    if(!kflag && unwrap_v2_header(passphrase, &v2header, aes_key, hmacsha1_key) != 0) exit(1);
+    if (v2header.blocksize == 0 || v2header.blocksize > INT_MAX) {
+      fprintf(stderr, "invalid block size: %lu\n", (unsigned long)v2header.blocksize);
+      exit(1);
+    }
+    CHUNK_SIZE = (int)v2header.blocksize;
   }
   
-  HMAC_CTX_init(&hmacsha1_ctx);
-  HMAC_Init_ex(&hmacsha1_ctx, hmacsha1_key, sizeof(hmacsha1_key), EVP_sha1(), NULL);
-  AES_set_decrypt_key(aes_key, CIPHER_KEY_LENGTH * 8, &aes_decrypt_key);
+  memcpy(hmacsha1_key_global, hmacsha1_key, sizeof(hmacsha1_key_global));
+  memcpy(aes_decrypt_key_global, aes_key, sizeof(aes_decrypt_key_global));
+
+  inbuf = malloc(CHUNK_SIZE);
+  outbuf = malloc(CHUNK_SIZE);
+  if (inbuf == NULL || outbuf == NULL) {
+    fprintf(stderr, "out of memory allocating chunk buffers!\n");
+    free(inbuf);
+    free(outbuf);
+    exit(1);
+  }
   
   if (verbose >= 1) {
     printf("AES Key: \n");
@@ -472,5 +548,9 @@ int main(int argc, char *argv[]) {
   }
   
   if (verbose)  fprintf(stderr, "%"PRIX32" chunks written\n", chunk_no);
+  free(inbuf);
+  free(outbuf);
+  if (in != stdin) fclose(in);
+  if (out != stdout) fclose(out);
   return(0);
 }
