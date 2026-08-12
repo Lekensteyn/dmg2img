@@ -35,7 +35,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <inttypes.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <arpa/inet.h>
+#endif
 #include <openssl/sha.h>
 #include <openssl/aes.h>
 #include <openssl/hmac.h>
